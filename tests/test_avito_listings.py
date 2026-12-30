@@ -1,6 +1,7 @@
 import json
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlparse
 
 from avito_listings import AvitoAPIError, AvitoClient
@@ -141,6 +142,15 @@ class AvitoListingsTests(unittest.TestCase):
 
         input_mock.assert_not_called()
         secret_prompt.assert_not_called()
+
+    def test_connection_error_includes_reason(self):
+        def failing_opener(request, timeout):
+            raise URLError("connection refused")
+
+        client = AvitoClient(access_token="token", opener=failing_opener)
+
+        with self.assertRaisesRegex(AvitoAPIError, "connection refused"):
+            client.get("/core/v1/accounts/self")
 
 
 if __name__ == "__main__":

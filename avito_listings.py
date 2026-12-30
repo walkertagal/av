@@ -148,9 +148,15 @@ class AvitoClient:
             with self._opener(request, timeout=self.timeout) as response:
                 body = response.read()
         except HTTPError as exc:
-            raise AvitoAPIError(f"Avito API returned HTTP {exc.code}") from exc
-        except (URLError, OSError) as exc:
-            raise AvitoAPIError("Could not connect to Avito API") from exc
+            raise AvitoAPIError(
+                f"Avito API returned HTTP {exc.code}: {exc.reason}"
+            ) from exc
+        except URLError as exc:
+            raise AvitoAPIError(
+                f"Could not connect to Avito API: {exc.reason}"
+            ) from exc
+        except OSError as exc:
+            raise AvitoAPIError(f"Could not connect to Avito API: {exc}") from exc
         try:
             payload = json.loads(body)
         except (TypeError, ValueError) as exc:
