@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 import math
 import os
@@ -14,10 +15,11 @@ from urllib.request import Request, urlopen
 
 try:
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import filedialog, ttk
 except ImportError:
     tk = None
     ttk = None
+    filedialog = None
 
 try:
     import certifi
@@ -26,6 +28,8 @@ except ImportError:
 
 DEFAULT_BASE_URL = "https://api.avito.ru"
 DEFAULT_PAGE_SIZE = 25
+CSV_FIELDS = ("id", "title", "price", "url")
+Listing = dict[str, int | float | str | None]
 
 
 class AvitoAPIError(RuntimeError):
@@ -82,14 +86,37 @@ def _listing_source(item: Any) -> dict[str, Any] | None:
     return item
 
 
-def _parse_listing(item: Any) -> dict[str, int | float | None] | None:
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _parse_listing(item: Any) -> Listing | None:
     source = _listing_source(item)
     if source is None:
         return None
     item_id = _item_id(source)
     if item_id is None:
         return None
-    return {"id": item_id, "price": _number(source.get("price"))}
+    title = source.get("title") or source.get("name")
+    url = source.get("url") or source.get("link") or source.get("uri")
+    return {
+        "id": item_id,
+        "title": _text(title),
+        "price": _number(source.get("price")),
+        "url": _text(url),
+    }
+
+
+def write_csv(listings: list[Listing], path: str) -> None:
+    with open(path, "w", encoding="utf-8-sig", newline="") as file:
+        writer = csv.DictWriter(
+            file,
+            fieldnames=CSV_FIELDS,
+            delimiter=";",
+            extrasaction="ignore",
+        )
+        writer.writeheader()
+        writer.writerows(listings)
 
 
 def _response_containers(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -254,12 +281,12 @@ class AvitoClient:
         *,
         page_size: int = DEFAULT_PAGE_SIZE,
         limit: int | None = None,
-    ) -> list[dict[str, int | float | None]]:
+    ) -> list[Listing]:
         if not 1 <= page_size < 100:
             raise ValueError("page_size must be between 1 and 99")
         if limit is not None and limit < 1:
             raise ValueError("limit must be greater than zero")
-        listings: list[dict[str, int | float | None]] = []
+        listings: list[Listing] = []
         page = 1
         while True:
             remaining = None if limit is None else limit - len(listings)
@@ -327,7 +354,8 @@ class AvitoGUI:
         self.client_id_var = tk.StringVar(master=root)
         self.client_secret_var = tk.StringVar(master=root)
         self.user_id_var = tk.StringVar(master=root)
-        self.results: queue.Queue[tuple[bool, str]] = queue.Queue()
+        self.results: queue.Queue[tuple[bool, Any]] = queue.Queue()
+        self.last_listings: list[Listing] = []
         self._running = False
         self._build_widgets()
 
@@ -354,6 +382,13 @@ class AvitoGUI:
         buttons.grid(row=3, column=0, columnspan=2, sticky="w", pady=8)
         self.run_button = ttk.Button(buttons, text="Get listings", command=self.start)
         self.run_button.pack(side="left")
+        self.export_button = ttk.Button(
+            buttons,
+            text="Export CSV",
+            command=self.export_csv,
+            state="disabled",
+        )
+        self.export_button.pack(side="left", padx=(8, 0))
         self.copy_button = ttk.Button(buttons, text="Copy log", command=self.copy_log)
         self.copy_button.pack(side="left", padx=(8, 0))
 
@@ -382,7 +417,9 @@ class AvitoGUI:
             return
 
         self._running = True
+        self.last_listings = []
         self.run_button.state(["disabled"])
+        self.export_button.state(["disabled"])
         self.append_log("Loading active listings...")
         threading.Thread(
             target=self._worker,
@@ -398,7 +435,6 @@ class AvitoGUI:
             if user_id is None:
                 user_id = client.get_current_user_id()
             listings = client.list_active_listings(user_id)
-            result = json.dumps(listings, ensure_ascii=False, indent=2)
         except Exception as exc:
             message = str(exc) or exc.__class__.__name__
             secrets = [client_id, client_secret]
@@ -407,7 +443,7 @@ class AvitoGUI:
             message = mask_sensitive_data(message, tuple(secrets))
             self.results.put((False, message))
         else:
-            self.results.put((True, result))
+            self.results.put((True, listings))
 
     def _poll_results(self) -> None:
         try:
@@ -418,9 +454,34 @@ class AvitoGUI:
         self._running = False
         self.run_button.state(["!disabled"])
         if ok:
-            self.append_log(payload)
+            self.last_listings = payload
+            self.append_log(json.dumps(payload, ensure_ascii=False, indent=2))
+            if self.last_listings:
+                self.export_button.state(["!disabled"])
         else:
             self.append_log(f"Error: {payload}")
+
+    def export_csv(self) -> None:
+        if not self.last_listings:
+            self.append_log("Error: No listings to export")
+            return
+        if filedialog is None:
+            self.append_log("Error: File dialog is unavailable")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Export listings to CSV",
+            defaultextension=".csv",
+            filetypes=(("CSV files", "*.csv"),),
+        )
+        if not path:
+            return
+        try:
+            write_csv(self.last_listings, path)
+        except (OSError, csv.Error) as exc:
+            self.append_log(f"Error: Could not export CSV: {exc}")
+        else:
+            self.append_log(f"Exported {len(self.last_listings)} listings to {path}")
 
     def append_log(self, text: str) -> None:
         self.log_text.configure(state="normal")
