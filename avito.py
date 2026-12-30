@@ -1,15 +1,21 @@
 from __future__ import annotations
 
-import argparse
-import getpass
 import json
 import math
-import os
-import sys
+import queue
+import re
+import threading
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, quote_plus, urlencode
 from urllib.request import Request, urlopen
+
+try:
+    import tkinter as tk
+    from tkinter import ttk
+except ImportError:
+    tk = None
+    ttk = None
 
 DEFAULT_BASE_URL = "https://api.avito.ru"
 DEFAULT_PAGE_SIZE = 100
@@ -123,25 +129,13 @@ class AvitoClient:
         self._access_token = access_token
         self._opener = opener or urlopen
 
-    @classmethod
-    def from_env(cls) -> AvitoClient:
-        return cls(
-            base_url=os.getenv("AVITO_BASE_URL", DEFAULT_BASE_URL),
-            access_token=os.getenv("AVITO_ACCESS_TOKEN"),
-            client_id=os.getenv("AVITO_CLIENT_ID"),
-            client_secret=os.getenv("AVITO_CLIENT_SECRET"),
-            scope=os.getenv("AVITO_SCOPE"),
+    @property
+    def sensitive_values(self) -> tuple[str, ...]:
+        return tuple(
+            value
+            for value in (self.client_id, self.client_secret, self._access_token)
+            if value
         )
-
-    def prompt_for_missing_credentials(self) -> None:
-        if self._access_token:
-            return
-        if not self.client_id:
-            self.client_id = input("Avito Client ID: ").strip()
-        if not self.client_secret:
-            self.client_secret = getpass.getpass("Avito Client Secret: ").strip()
-        if not self.client_id or not self.client_secret:
-            raise AvitoAPIError("Client ID and Client Secret must not be empty")
 
     def _request_json(self, request: Request) -> dict[str, Any]:
         try:
@@ -191,6 +185,9 @@ class AvitoClient:
         response = self._request_json(request)
         token = response.get("access_token")
         if not isinstance(token, str) or not token:
+            error = response.get("error")
+            if isinstance(error, str) and error:
+                raise AvitoAPIError(f"Avito API authorization error: {error}")
             raise AvitoAPIError("Avito API token response does not contain access_token")
         self._access_token = token
         return token
@@ -218,9 +215,7 @@ class AvitoClient:
                 return value
             if isinstance(value, str) and value.isdigit():
                 return int(value)
-        raise AvitoAPIError(
-            "Could not determine Avito user_id; pass --user-id or set AVITO_USER_ID"
-        )
+        raise AvitoAPIError("Could not determine Avito user_id; specify user_id in the window")
 
     def list_active_listings(
         self,
@@ -265,49 +260,160 @@ class AvitoClient:
         return listings
 
 
-def _positive_int(value: str) -> int:
+def mask_sensitive_data(text: str, secrets: tuple[str, ...]) -> str:
+    variants = {
+        value
+        for secret in secrets
+        if secret
+        for value in (secret, quote(secret, safe=""), quote_plus(secret))
+        if value
+    }
+    if not variants:
+        return text
+    pattern = re.compile("|".join(re.escape(value) for value in sorted(variants, key=len, reverse=True)))
+    return pattern.sub("[hidden]", text)
+
+
+def parse_user_id(value: str) -> int | None:
+    value = value.strip()
+    if not value:
+        return None
     try:
-        number = int(value)
+        user_id = int(value)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be an integer") from exc
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be greater than zero")
-    return number
+        raise ValueError("user_id must be an integer") from exc
+    if user_id <= 0:
+        raise ValueError("user_id must be greater than zero")
+    return user_id
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Get active Avito listings with their IDs and prices."
-    )
-    parser.add_argument("--user-id", type=int, help="Avito numeric user ID")
-    parser.add_argument("--limit", type=_positive_int, help="Maximum number of listings")
-    parser.add_argument(
-        "--page-size",
-        type=_positive_int,
-        default=DEFAULT_PAGE_SIZE,
-        help="Listings per API page (default: 100)",
-    )
-    args = parser.parse_args(argv)
-    try:
-        user_id = args.user_id
-        if user_id is None and os.getenv("AVITO_USER_ID"):
-            user_id = int(os.environ["AVITO_USER_ID"])
-        client = AvitoClient.from_env()
-        client.prompt_for_missing_credentials()
-        if user_id is None:
-            user_id = client.get_current_user_id()
-        listings = client.list_active_listings(
-            user_id,
-            page_size=args.page_size,
-            limit=args.limit,
+class AvitoGUI:
+    def __init__(self, root: Any) -> None:
+        if tk is None or ttk is None:
+            raise RuntimeError("Tkinter is not available")
+        self.root = root
+        self.root.title("Avito listings")
+        self.client_id_var = tk.StringVar(master=root)
+        self.client_secret_var = tk.StringVar(master=root)
+        self.user_id_var = tk.StringVar(master=root)
+        self.results: queue.Queue[tuple[bool, str]] = queue.Queue()
+        self._running = False
+        self._build_widgets()
+
+    def _build_widgets(self) -> None:
+        container = ttk.Frame(self.root, padding=10)
+        container.pack(fill="both", expand=True)
+
+        ttk.Label(container, text="Client ID").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(container, textvariable=self.client_id_var, width=50).grid(
+            row=0, column=1, sticky="ew", pady=4
         )
-    except (AvitoAPIError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    json.dump(listings, sys.stdout, ensure_ascii=False, indent=2)
-    sys.stdout.write("\n")
-    return 0
+        ttk.Label(container, text="Client Secret").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(container, textvariable=self.client_secret_var, show="*", width=50).grid(
+            row=1, column=1, sticky="ew", pady=4
+        )
+        ttk.Label(container, text="user_id (optional)").grid(
+            row=2, column=0, sticky="w", pady=4
+        )
+        ttk.Entry(container, textvariable=self.user_id_var, width=50).grid(
+            row=2, column=1, sticky="ew", pady=4
+        )
+
+        buttons = ttk.Frame(container)
+        buttons.grid(row=3, column=0, columnspan=2, sticky="w", pady=8)
+        self.run_button = ttk.Button(buttons, text="Get listings", command=self.start)
+        self.run_button.pack(side="left")
+        self.copy_button = ttk.Button(buttons, text="Copy log", command=self.copy_log)
+        self.copy_button.pack(side="left", padx=(8, 0))
+
+        self.log_text = tk.Text(container, height=18, width=70, wrap="word")
+        self.log_text.grid(row=4, column=0, columnspan=2, sticky="nseu")
+        self.log_text.configure(state="disabled")
+        scrollbar = ttk.Scrollbar(container, orient="vertical", command=self.log_text.yview)
+        scrollbar.grid(row=4, column=2, sticky="ns")
+        self.log_text.configure(yscrollcommand=scrollbar.set)
+
+        container.columnconfigure(1, weight=1)
+        container.rowconfigure(4, weight=1)
+
+    def start(self) -> None:
+        if self._running:
+            return
+        client_id = self.client_id_var.get().strip()
+        client_secret = self.client_secret_var.get().strip()
+        if not client_id or not client_secret:
+            self.append_log("Error: Client ID and Client Secret are required")
+            return
+        try:
+            user_id = parse_user_id(self.user_id_var.get())
+        except ValueError as exc:
+            self.append_log(f"Error: {exc}")
+            return
+
+        self._running = True
+        self.run_button.state(["disabled"])
+        self.append_log("Loading active listings...")
+        threading.Thread(
+            target=self._worker,
+            args=(client_id, client_secret, user_id),
+            daemon=True,
+        ).start()
+        self.root.after(100, self._poll_results)
+
+    def _worker(self, client_id: str, client_secret: str, user_id: int | None) -> None:
+        client: AvitoClient | None = None
+        try:
+            client = AvitoClient(client_id=client_id, client_secret=client_secret)
+            if user_id is None:
+                user_id = client.get_current_user_id()
+            listings = client.list_active_listings(user_id)
+            result = json.dumps(listings, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            message = str(exc) or exc.__class__.__name__
+            secrets = [client_id, client_secret]
+            if client is not None:
+                secrets.extend(client.sensitive_values)
+            message = mask_sensitive_data(message, tuple(secrets))
+            self.results.put((False, message))
+        else:
+            self.results.put((True, result))
+
+    def _poll_results(self) -> None:
+        try:
+            ok, payload = self.results.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._poll_results)
+            return
+        self._running = False
+        self.run_button.state(["!disabled"])
+        if ok:
+            self.append_log(payload)
+        else:
+            self.append_log(f"Error: {payload}")
+
+    def append_log(self, text: str) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.insert(tk.END, text + "\n")
+        self.log_text.configure(state="disabled")
+        self.log_text.see(tk.END)
+
+    def copy_log(self) -> None:
+        text = self.log_text.get("1.0", tk.END).strip()
+        if text:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+
+
+def main() -> None:
+    if tk is None or ttk is None:
+        raise SystemExit("Tkinter is not available. Install Python with Tk support.")
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        raise SystemExit(f"Cannot open GUI: {exc}") from exc
+    AvitoGUI(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
