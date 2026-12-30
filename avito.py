@@ -29,6 +29,11 @@ try:
 except ImportError:
     certifi = None
 
+try:
+    import openpyxl
+except ImportError:
+    openpyxl = None
+
 DEFAULT_BASE_URL = "https://api.avito.ru"
 DEFAULT_PAGE_SIZE = 25
 CSV_FIELDS = ("id", "title", "price")
@@ -120,6 +125,21 @@ def write_csv(listings: list[Listing], path: str) -> None:
         )
         writer.writeheader()
         writer.writerows(listings)
+
+
+def write_xlsx(listings: list[Listing], path: str) -> None:
+    if openpyxl is None:
+        raise AvitoAPIError("Install openpyxl: python -m pip install openpyxl")
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Объявления"
+    sheet.append(["id", "title", "price"])
+    for item in listings:
+        sheet.append([item.get("id"), item.get("title"), item.get("price")])
+    sheet.column_dimensions["A"].width = 15
+    sheet.column_dimensions["B"].width = 50
+    sheet.column_dimensions["C"].width = 15
+    workbook.save(path)
 
 
 def _response_containers(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -414,8 +434,62 @@ def _csv_delimiter(text: str) -> str:
     return ";" if header.count(";") >= header.count(",") else ","
 
 
-def read_price_changes(
-    path: str,
+def _normalize_header(value: Any) -> str:
+    header = str(value).strip().lower() if value is not None else ""
+    return {"название": "title", "цена": "price"}.get(header, header)
+
+
+def _read_csv_rows(path: str) -> list[dict[str, Any]]:
+    with open(path, "rb") as file:
+        text = _decode_csv(file.read())
+    reader = csv.DictReader(io.StringIO(text), delimiter=_csv_delimiter(text))
+    fieldnames = [_normalize_header(value) for value in reader.fieldnames or []]
+    if not {"id", "price"}.issubset(fieldnames):
+        raise AvitoAPIError("File must contain id and price columns")
+    rows = []
+    for row in reader:
+        rows.append(
+            {
+                _normalize_header(key): value
+                for key, value in row.items()
+                if key is not None
+            }
+        )
+    return rows
+
+
+def _read_xlsx_rows(path: str) -> list[dict[str, Any]]:
+    if openpyxl is None:
+        raise AvitoAPIError("Install openpyxl: python -m pip install openpyxl")
+    workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        sheet = workbook.active
+        rows = sheet.iter_rows(values_only=True)
+        try:
+            header = next(rows)
+        except StopIteration as exc:
+            raise AvitoAPIError("Excel file is empty") from exc
+        fieldnames = [_normalize_header(value) for value in header]
+        if not {"id", "price"}.issubset(fieldnames):
+            raise AvitoAPIError("File must contain id and price columns")
+        result = []
+        for values in rows:
+            if all(value is None or value == "" for value in values):
+                continue
+            result.append(
+                {
+                    field: value
+                    for field, value in zip(fieldnames, values)
+                    if field
+                }
+            )
+        return result
+    finally:
+        workbook.close()
+
+
+def _price_changes_from_rows(
+    rows: list[dict[str, Any]],
     current_listings: list[Listing],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     current_by_id: dict[int, Listing] = {}
@@ -427,15 +501,12 @@ def read_price_changes(
     changes: list[dict[str, Any]] = []
     errors: list[str] = []
     seen_ids: set[int] = set()
-    with open(path, "rb") as file:
-        text = _decode_csv(file.read())
-    reader = csv.DictReader(io.StringIO(text), delimiter=_csv_delimiter(text))
-    fieldnames = reader.fieldnames or []
-    if not {"id", "price"}.issubset(fieldnames):
-        raise AvitoAPIError("CSV must contain id and price columns")
-    for row_number, row in enumerate(reader, start=2):
+    for row_number, row in enumerate(rows, start=2):
         try:
-            item_id = parse_user_id(row.get("id") or "")
+            raw_id = row.get("id")
+            if isinstance(raw_id, float) and raw_id.is_integer():
+                raw_id = int(raw_id)
+            item_id = parse_user_id(str(raw_id).strip() if raw_id is not None else "")
             if item_id is None:
                 raise ValueError("id is required")
             if item_id in seen_ids:
@@ -461,6 +532,17 @@ def read_price_changes(
         except ValueError as exc:
             errors.append(f"Row {row_number}: {exc}")
     return changes, errors
+
+
+def read_price_changes(
+    path: str,
+    current_listings: list[Listing],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    if path.lower().endswith(".xlsx"):
+        rows = _read_xlsx_rows(path)
+    else:
+        rows = _read_csv_rows(path)
+    return _price_changes_from_rows(rows, current_listings)
 
 
 class AvitoGUI:
@@ -498,22 +580,22 @@ class AvitoGUI:
 
         buttons = ttk.Frame(container)
         buttons.grid(row=3, column=0, columnspan=2, sticky="w", pady=8)
-        self.run_button = ttk.Button(buttons, text="Get listings", command=self.start)
+        self.run_button = ttk.Button(buttons, text="Создать лист", command=self.start)
         self.run_button.pack(side="left")
         self.import_button = ttk.Button(
             buttons,
-            text="Import prices",
+            text="Импорт лист",
             command=self.import_prices,
         )
         self.import_button.pack(side="left", padx=(8, 0))
         self.export_button = ttk.Button(
             buttons,
-            text="Export CSV",
-            command=self.export_csv,
+            text="Экспорт лист",
+            command=self.export_excel,
             state="disabled",
         )
         self.export_button.pack(side="left", padx=(8, 0))
-        self.copy_button = ttk.Button(buttons, text="Copy log", command=self.copy_log)
+        self.copy_button = ttk.Button(buttons, text="Скопировать логи", command=self.copy_log)
         self.copy_button.pack(side="left", padx=(8, 0))
 
         self.log_text = tk.Text(container, height=18, width=70, wrap="word")
@@ -612,15 +694,15 @@ class AvitoGUI:
             return
         path = filedialog.askopenfilename(
             parent=self.root,
-            title="Import prices from CSV",
-            filetypes=(("CSV files", "*.csv"),),
+            title="Импорт листа из Excel",
+            filetypes=(("Книги Excel", "*.xlsx"), ("CSV files", "*.csv")),
         )
         if not path:
             return
         try:
             changes, errors = read_price_changes(path, self.last_listings)
-        except (OSError, csv.Error, AvitoAPIError, ValueError) as exc:
-            self.append_log(f"Error: Could not read CSV: {exc}")
+        except Exception as exc:
+            self.append_log(f"Error: Could not read file: {exc}")
             return
         if errors:
             for error in errors:
@@ -691,7 +773,7 @@ class AvitoGUI:
         else:
             self.results.put(("import", True, results))
 
-    def export_csv(self) -> None:
+    def export_excel(self) -> None:
         if not self.last_listings:
             self.append_log("Error: No listings to export")
             return
@@ -700,16 +782,16 @@ class AvitoGUI:
             return
         path = filedialog.asksaveasfilename(
             parent=self.root,
-            title="Export listings to CSV",
-            defaultextension=".csv",
-            filetypes=(("CSV files", "*.csv"),),
+            title="Экспорт листа в Excel",
+            defaultextension=".xlsx",
+            filetypes=(("Книги Excel", "*.xlsx"),),
         )
         if not path:
             return
         try:
-            write_csv(self.last_listings, path)
-        except (OSError, csv.Error) as exc:
-            self.append_log(f"Error: Could not export CSV: {exc}")
+            write_xlsx(self.last_listings, path)
+        except Exception as exc:
+            self.append_log(f"Error: Could not export Excel file: {exc}")
         else:
             self.append_log(f"Exported {len(self.last_listings)} listings to {path}")
 
