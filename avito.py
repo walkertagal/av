@@ -20,7 +20,7 @@ except ImportError:
     ttk = None
 
 DEFAULT_BASE_URL = "https://api.avito.ru"
-DEFAULT_PAGE_SIZE = 100
+DEFAULT_PAGE_SIZE = 25
 
 
 class AvitoAPIError(RuntimeError):
@@ -87,19 +87,30 @@ def _parse_listing(item: Any) -> dict[str, int | float | None] | None:
     return {"id": item_id, "price": _number(source.get("price"))}
 
 
+def _response_containers(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    containers = [payload]
+    for key in ("data", "result"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+    for container in tuple(containers):
+        meta = container.get("meta")
+        if isinstance(meta, dict):
+            containers.append(meta)
+    return containers
+
+
 def _items(payload: dict[str, Any]) -> list[Any]:
-    for key in ("items", "result", "resources"):
-        value = payload.get(key)
-        if isinstance(value, list):
-            return value
+    for container in _response_containers(payload):
+        for key in ("items", "result", "resources"):
+            value = container.get(key)
+            if isinstance(value, list):
+                return value
     raise AvitoAPIError("Avito API response does not contain a listings list")
 
 
 def _total(payload: dict[str, Any]) -> int | None:
-    containers = [payload]
-    if isinstance(payload.get("meta"), dict):
-        containers.append(payload["meta"])
-    for container in containers:
+    for container in _response_containers(payload):
         for key in ("total", "count"):
             value = container.get(key)
             if isinstance(value, bool):
@@ -237,8 +248,8 @@ class AvitoClient:
         page_size: int = DEFAULT_PAGE_SIZE,
         limit: int | None = None,
     ) -> list[dict[str, int | float | None]]:
-        if page_size < 1:
-            raise ValueError("page_size must be greater than zero")
+        if not 1 <= page_size < 100:
+            raise ValueError("page_size must be between 1 and 99")
         if limit is not None and limit < 1:
             raise ValueError("limit must be greater than zero")
         listings: list[dict[str, int | float | None]] = []
