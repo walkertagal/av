@@ -327,7 +327,7 @@ class AvitoGUI:
         self.copy_button.pack(side="left", padx=(8, 0))
 
         self.log_text = tk.Text(container, height=18, width=70, wrap="word")
-        self.log_text.grid(row=4, column=0, columnspan=2, sticky="nseu")
+        self.log_text.grid(row=4, column=0, columnspan=2, sticky="nsew")
         self.log_text.configure(state="disabled")
         scrollbar = ttk.Scrollbar(container, orient="vertical", command=self.log_text.yview)
         scrollbar.grid(row=4, column=2, sticky="ns")
