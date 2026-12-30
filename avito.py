@@ -8,6 +8,7 @@ import queue
 import re
 import ssl
 import threading
+import uuid
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, quote_plus, urlencode
@@ -15,11 +16,12 @@ from urllib.request import Request, urlopen
 
 try:
     import tkinter as tk
-    from tkinter import filedialog, ttk
+    from tkinter import filedialog, messagebox, ttk
 except ImportError:
     tk = None
     ttk = None
     filedialog = None
+    messagebox = None
 
 try:
     import certifi
@@ -263,6 +265,37 @@ class AvitoClient:
         )
         return self._request_json(request)
 
+    def update_price(
+        self,
+        item_id: int,
+        price: int | float,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id <= 0:
+            raise ValueError("item_id must be a positive integer")
+        number = _number(price)
+        if number is None or number < 0:
+            raise ValueError("price must be a non-negative number")
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self._get_access_token()}",
+            "Content-Type": "application/json",
+        }
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+        request = Request(
+            f"{self.base_url}/core/v1/items/{item_id}/update_price",
+            data=json.dumps({"price": number}).encode(),
+            headers=headers,
+            method="POST",
+        )
+        response = self._request_json(request)
+        if response.get("ok") is False:
+            error = response.get("error") or response.get("message") or response
+            raise AvitoAPIError(f"Avito API could not update price: {error}")
+        return response
+
     def get_current_user_id(self) -> int:
         payload = self.get("/core/v1/accounts/self")
         for key in ("id", "user_id", "userId"):
@@ -345,6 +378,54 @@ def parse_user_id(value: str) -> int | None:
     return user_id
 
 
+def read_price_changes(
+    path: str,
+    current_listings: list[Listing],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    current_by_id: dict[int, Listing] = {}
+    for item in current_listings:
+        item_id = _item_id(item)
+        if item_id is not None:
+            current_by_id[item_id] = item
+
+    changes: list[dict[str, Any]] = []
+    errors: list[str] = []
+    seen_ids: set[int] = set()
+    with open(path, encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file, delimiter=";")
+        fieldnames = reader.fieldnames or []
+        if not {"id", "price"}.issubset(fieldnames):
+            raise AvitoAPIError("CSV must contain id and price columns")
+        for row_number, row in enumerate(reader, start=2):
+            try:
+                item_id = parse_user_id(row.get("id") or "")
+                if item_id is None:
+                    raise ValueError("id is required")
+                if item_id in seen_ids:
+                    raise ValueError(f"duplicate id {item_id}")
+                seen_ids.add(item_id)
+                price = _number(row.get("price"))
+                if price is None or price < 0:
+                    raise ValueError("price must be a non-negative number")
+                current = current_by_id.get(item_id)
+                if current is None:
+                    errors.append(f"Row {row_number}: unknown id {item_id}")
+                    continue
+                if current.get("price") == price:
+                    continue
+                changes.append(
+                    {
+                        "id": item_id,
+                        "title": current.get("title") or f"ID {item_id}",
+                        "old_price": current.get("price"),
+                        "price": price,
+                    }
+                )
+            except ValueError as exc:
+                errors.append(f"Row {row_number}: {exc}")
+    return changes, errors
+
+
 class AvitoGUI:
     def __init__(self, root: Any) -> None:
         if tk is None or ttk is None:
@@ -354,7 +435,7 @@ class AvitoGUI:
         self.client_id_var = tk.StringVar(master=root)
         self.client_secret_var = tk.StringVar(master=root)
         self.user_id_var = tk.StringVar(master=root)
-        self.results: queue.Queue[tuple[bool, Any]] = queue.Queue()
+        self.results: queue.Queue[tuple[str, bool, Any]] = queue.Queue()
         self.last_listings: list[Listing] = []
         self._running = False
         self._build_widgets()
@@ -382,6 +463,12 @@ class AvitoGUI:
         buttons.grid(row=3, column=0, columnspan=2, sticky="w", pady=8)
         self.run_button = ttk.Button(buttons, text="Get listings", command=self.start)
         self.run_button.pack(side="left")
+        self.import_button = ttk.Button(
+            buttons,
+            text="Import prices",
+            command=self.import_prices,
+        )
+        self.import_button.pack(side="left", padx=(8, 0))
         self.export_button = ttk.Button(
             buttons,
             text="Export CSV",
@@ -402,6 +489,14 @@ class AvitoGUI:
         container.columnconfigure(1, weight=1)
         container.rowconfigure(4, weight=1)
 
+    def _set_running(self, running: bool) -> None:
+        self._running = running
+        self.run_button.state(["disabled" if running else "!disabled"])
+        self.import_button.state(["disabled" if running else "!disabled"])
+        self.export_button.state(
+            ["disabled" if running or not self.last_listings else "!disabled"]
+        )
+
     def start(self) -> None:
         if self._running:
             return
@@ -416,10 +511,8 @@ class AvitoGUI:
             self.append_log(f"Error: {exc}")
             return
 
-        self._running = True
         self.last_listings = []
-        self.run_button.state(["disabled"])
-        self.export_button.state(["disabled"])
+        self._set_running(True)
         self.append_log("Loading active listings...")
         threading.Thread(
             target=self._worker,
@@ -441,25 +534,125 @@ class AvitoGUI:
             if client is not None:
                 secrets.extend(client.sensitive_values)
             message = mask_sensitive_data(message, tuple(secrets))
-            self.results.put((False, message))
+            self.results.put(("get", False, message))
         else:
-            self.results.put((True, listings))
+            self.results.put(("get", True, listings))
 
     def _poll_results(self) -> None:
         try:
-            ok, payload = self.results.get_nowait()
+            operation, ok, payload = self.results.get_nowait()
         except queue.Empty:
             self.root.after(100, self._poll_results)
             return
-        self._running = False
-        self.run_button.state(["!disabled"])
-        if ok:
+        if not ok:
+            self.append_log(f"Error: {payload}")
+        elif operation == "get":
             self.last_listings = payload
             self.append_log(json.dumps(payload, ensure_ascii=False, indent=2))
-            if self.last_listings:
-                self.export_button.state(["!disabled"])
         else:
-            self.append_log(f"Error: {payload}")
+            for result in payload:
+                if not result.get("ok"):
+                    continue
+                for item in self.last_listings:
+                    if item.get("id") == result.get("id"):
+                        item["price"] = result.get("price")
+            self.append_log(json.dumps(payload, ensure_ascii=False, indent=2))
+        self._set_running(False)
+
+    def import_prices(self) -> None:
+        if self._running:
+            return
+        if not self.last_listings:
+            self.append_log("Error: Load listings before importing prices")
+            return
+        if filedialog is None or messagebox is None:
+            self.append_log("Error: File dialog is unavailable")
+            return
+        client_id = self.client_id_var.get().strip()
+        client_secret = self.client_secret_var.get().strip()
+        if not client_id or not client_secret:
+            self.append_log("Error: Client ID and Client Secret are required")
+            return
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Import prices from CSV",
+            filetypes=(("CSV files", "*.csv"),),
+        )
+        if not path:
+            return
+        try:
+            changes, errors = read_price_changes(path, self.last_listings)
+        except (OSError, csv.Error, AvitoAPIError, ValueError) as exc:
+            self.append_log(f"Error: Could not read CSV: {exc}")
+            return
+        if errors:
+            for error in errors:
+                self.append_log(f"Error: {error}")
+            return
+        if not changes:
+            self.append_log("No price changes")
+            return
+        for change in changes:
+            change["idempotency_key"] = uuid.uuid4().hex
+            self.append_log(
+                f"{change['title']} (ID {change['id']}): "
+                f"{change['old_price']} -> {change['price']}"
+            )
+        confirmed = messagebox.askyesno(
+            "Confirm price import",
+            "Ебло утиное, ты все правильно отредактировал?",
+            parent=self.root,
+        )
+        if not confirmed:
+            self.append_log("Price import cancelled")
+            return
+        self._set_running(True)
+        threading.Thread(
+            target=self._import_worker,
+            args=(client_id, client_secret, changes),
+            daemon=True,
+        ).start()
+        self.root.after(100, self._poll_results)
+
+    def _import_worker(
+        self,
+        client_id: str,
+        client_secret: str,
+        changes: list[dict[str, Any]],
+    ) -> None:
+        client: AvitoClient | None = None
+        secrets = [client_id, client_secret]
+        results: list[dict[str, Any]] = []
+        try:
+            client = AvitoClient(client_id=client_id, client_secret=client_secret)
+            secrets.extend(client.sensitive_values)
+            for change in changes:
+                try:
+                    client.update_price(
+                        change["id"],
+                        change["price"],
+                        idempotency_key=change["idempotency_key"],
+                    )
+                except Exception as exc:
+                    message = mask_sensitive_data(
+                        str(exc) or exc.__class__.__name__,
+                        tuple(secrets),
+                    )
+                    results.append(
+                        {"id": change["id"], "ok": False, "error": message}
+                    )
+                else:
+                    results.append(
+                        {"id": change["id"], "ok": True, "price": change["price"]}
+                    )
+        except Exception as exc:
+            message = mask_sensitive_data(
+                str(exc) or exc.__class__.__name__,
+                tuple(secrets),
+            )
+            self.results.put(("import", False, message))
+        else:
+            self.results.put(("import", True, results))
 
     def export_csv(self) -> None:
         if not self.last_listings:
