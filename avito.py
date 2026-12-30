@@ -28,7 +28,7 @@ except ImportError:
 
 DEFAULT_BASE_URL = "https://api.avito.ru"
 DEFAULT_PAGE_SIZE = 25
-CSV_FIELDS = ("id", "title", "price", "url")
+CSV_FIELDS = ("id", "title", "price")
 Listing = dict[str, int | float | str | None]
 
 
