@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import queue
 import re
+import ssl
 import threading
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -118,6 +120,7 @@ class AvitoClient:
         client_id: str | None = None,
         client_secret: str | None = None,
         scope: str | None = None,
+        ca_bundle: str | None = None,
         timeout: float = 30,
         opener: Any = None,
     ) -> None:
@@ -127,7 +130,17 @@ class AvitoClient:
         self.scope = scope
         self.timeout = timeout
         self._access_token = access_token
-        self._opener = opener or urlopen
+        ca_bundle = ca_bundle or os.getenv("AVITO_CA_BUNDLE") or os.getenv("SSL_CERT_FILE")
+        try:
+            self._ssl_context = ssl.create_default_context()
+            if ca_bundle:
+                self._ssl_context.load_verify_locations(cafile=ca_bundle)
+        except (OSError, ssl.SSLError) as exc:
+            raise AvitoAPIError(f"Cannot load CA bundle: {exc}") from exc
+        self._opener = opener or self._open
+
+    def _open(self, request: Request, timeout: float) -> Any:
+        return urlopen(request, timeout=timeout, context=self._ssl_context)
 
     @property
     def sensitive_values(self) -> tuple[str, ...]:
