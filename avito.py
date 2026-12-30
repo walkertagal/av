@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
 import os
@@ -378,6 +379,41 @@ def parse_user_id(value: str) -> int | None:
     return user_id
 
 
+def _csv_text_score(text: str) -> int:
+    score = 0
+    for char in text:
+        if char.isalnum() or char.isspace() or char in ",;.:!?\"'()[]{}":
+            score += 1
+        elif char in "-_/\\@#$%&*+=<>|":
+            score += 1
+        else:
+            score -= 2
+    return score
+
+
+def _decode_csv(data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    candidates: list[tuple[int, str]] = []
+    for encoding in ("cp1251", "mac_cyrillic", "cp866"):
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        candidates.append((_csv_text_score(text), text))
+    if not candidates:
+        raise AvitoAPIError("Could not decode CSV; save it as CSV UTF-8 or Windows-1251")
+    return max(candidates, key=lambda candidate: candidate[0])[1]
+
+
+def _csv_delimiter(text: str) -> str:
+    lines = text.splitlines()
+    header = lines[0] if lines else ""
+    return ";" if header.count(";") >= header.count(",") else ","
+
+
 def read_price_changes(
     path: str,
     current_listings: list[Listing],
@@ -391,38 +427,39 @@ def read_price_changes(
     changes: list[dict[str, Any]] = []
     errors: list[str] = []
     seen_ids: set[int] = set()
-    with open(path, encoding="utf-8-sig", newline="") as file:
-        reader = csv.DictReader(file, delimiter=";")
-        fieldnames = reader.fieldnames or []
-        if not {"id", "price"}.issubset(fieldnames):
-            raise AvitoAPIError("CSV must contain id and price columns")
-        for row_number, row in enumerate(reader, start=2):
-            try:
-                item_id = parse_user_id(row.get("id") or "")
-                if item_id is None:
-                    raise ValueError("id is required")
-                if item_id in seen_ids:
-                    raise ValueError(f"duplicate id {item_id}")
-                seen_ids.add(item_id)
-                price = _number(row.get("price"))
-                if price is None or price < 0:
-                    raise ValueError("price must be a non-negative number")
-                current = current_by_id.get(item_id)
-                if current is None:
-                    errors.append(f"Row {row_number}: unknown id {item_id}")
-                    continue
-                if current.get("price") == price:
-                    continue
-                changes.append(
-                    {
-                        "id": item_id,
-                        "title": current.get("title") or f"ID {item_id}",
-                        "old_price": current.get("price"),
-                        "price": price,
-                    }
-                )
-            except ValueError as exc:
-                errors.append(f"Row {row_number}: {exc}")
+    with open(path, "rb") as file:
+        text = _decode_csv(file.read())
+    reader = csv.DictReader(io.StringIO(text), delimiter=_csv_delimiter(text))
+    fieldnames = reader.fieldnames or []
+    if not {"id", "price"}.issubset(fieldnames):
+        raise AvitoAPIError("CSV must contain id and price columns")
+    for row_number, row in enumerate(reader, start=2):
+        try:
+            item_id = parse_user_id(row.get("id") or "")
+            if item_id is None:
+                raise ValueError("id is required")
+            if item_id in seen_ids:
+                raise ValueError(f"duplicate id {item_id}")
+            seen_ids.add(item_id)
+            price = _number(row.get("price"))
+            if price is None or price < 0:
+                raise ValueError("price must be a non-negative number")
+            current = current_by_id.get(item_id)
+            if current is None:
+                errors.append(f"Row {row_number}: unknown id {item_id}")
+                continue
+            if current.get("price") == price:
+                continue
+            changes.append(
+                {
+                    "id": item_id,
+                    "title": current.get("title") or f"ID {item_id}",
+                    "old_price": current.get("price"),
+                    "price": price,
+                }
+            )
+        except ValueError as exc:
+            errors.append(f"Row {row_number}: {exc}")
     return changes, errors
 
 
