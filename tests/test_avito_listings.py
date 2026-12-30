@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 from avito_listings import AvitoAPIError, AvitoClient
@@ -117,6 +118,29 @@ class AvitoListingsTests(unittest.TestCase):
 
         with self.assertRaises(AvitoAPIError):
             client.get_current_user_id()
+
+    def test_prompts_for_missing_credentials(self):
+        client = AvitoClient(opener=FakeAvitoAPI())
+
+        with patch("builtins.input", return_value="client-id"), patch(
+            "avito_listings.getpass.getpass", return_value="client-secret"
+        ) as secret_prompt:
+            client.prompt_for_missing_credentials()
+
+        self.assertEqual(client.client_id, "client-id")
+        self.assertEqual(client.client_secret, "client-secret")
+        secret_prompt.assert_called_once()
+
+    def test_access_token_skips_credential_prompt(self):
+        client = AvitoClient(access_token="token", opener=FakeAvitoAPI())
+
+        with patch("builtins.input") as input_mock, patch(
+            "avito_listings.getpass.getpass"
+        ) as secret_prompt:
+            client.prompt_for_missing_credentials()
+
+        input_mock.assert_not_called()
+        secret_prompt.assert_not_called()
 
 
 if __name__ == "__main__":

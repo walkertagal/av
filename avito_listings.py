@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import math
 import os
@@ -131,6 +132,16 @@ class AvitoClient:
             client_secret=os.getenv("AVITO_CLIENT_SECRET"),
             scope=os.getenv("AVITO_SCOPE"),
         )
+
+    def prompt_for_missing_credentials(self) -> None:
+        if self._access_token:
+            return
+        if not self.client_id:
+            self.client_id = input("Avito Client ID: ").strip()
+        if not self.client_secret:
+            self.client_secret = getpass.getpass("Avito Client Secret: ").strip()
+        if not self.client_id or not self.client_secret:
+            raise AvitoAPIError("Client ID and Client Secret must not be empty")
 
     def _request_json(self, request: Request) -> dict[str, Any]:
         try:
@@ -276,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         if user_id is None and os.getenv("AVITO_USER_ID"):
             user_id = int(os.environ["AVITO_USER_ID"])
         client = AvitoClient.from_env()
+        client.prompt_for_missing_credentials()
         if user_id is None:
             user_id = client.get_current_user_id()
         listings = client.list_active_listings(

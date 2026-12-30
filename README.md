@@ -6,25 +6,21 @@
 
 Нужен Python 3.10 или новее. Внешние зависимости не требуются.
 
-Задайте один из вариантов авторизации:
-
-```bash
-export AVITO_ACCESS_TOKEN="your-access-token"
-```
-
-или
-
-```bash
-export AVITO_CLIENT_ID="your-client-id"
-export AVITO_CLIENT_SECRET="your-client-secret"
-```
-
-`user_id` можно передать аргументом или переменной `AVITO_USER_ID`. Если он не задан, скрипт получит его через `/core/v1/accounts/self`.
+Запустите скрипт:
 
 ```bash
 python avito_listings.py
+```
+
+Если переменные окружения не заданы, скрипт попросит ввести Client ID и Client Secret. Секретный ключ вводится скрыто и не сохраняется в коде. `user_id` определяется автоматически через `/core/v1/accounts/self`.
+
+Можно также задать `user_id` аргументом или переменной `AVITO_USER_ID`:
+
+```bash
 python avito_listings.py --user-id 123456 --limit 20
 ```
+
+Для неинтерактивного запуска поддерживаются `AVITO_ACCESS_TOKEN` либо `AVITO_CLIENT_ID` и `AVITO_CLIENT_SECRET`.
 
 Скрипт выводит JSON с активными объявлениями:
 
