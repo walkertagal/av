@@ -19,6 +19,11 @@ except ImportError:
     tk = None
     ttk = None
 
+try:
+    import certifi
+except ImportError:
+    certifi = None
+
 DEFAULT_BASE_URL = "https://api.avito.ru"
 DEFAULT_PAGE_SIZE = 25
 
@@ -142,6 +147,8 @@ class AvitoClient:
         self.timeout = timeout
         self._access_token = access_token
         ca_bundle = ca_bundle or os.getenv("AVITO_CA_BUNDLE") or os.getenv("SSL_CERT_FILE")
+        if not ca_bundle and certifi is not None:
+            ca_bundle = certifi.where()
         try:
             self._ssl_context = ssl.create_default_context()
             if ca_bundle:
