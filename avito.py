@@ -556,6 +556,7 @@ class AvitoGUI:
         self.user_id_var = tk.StringVar(master=root)
         self.results: queue.Queue[tuple[str, bool, Any]] = queue.Queue()
         self.last_listings: list[Listing] = []
+        self.selected_item_id: int | None = None
         self._running = False
         self._build_widgets()
 
@@ -598,15 +599,123 @@ class AvitoGUI:
         self.copy_button = ttk.Button(buttons, text="Скопировать логи", command=self.copy_log)
         self.copy_button.pack(side="left", padx=(8, 0))
 
-        self.log_text = tk.Text(container, height=18, width=70, wrap="word")
-        self.log_text.grid(row=4, column=0, columnspan=2, sticky="nsew")
+        self.listings_tree = ttk.Treeview(
+            container,
+            columns=("id", "title", "price"),
+            show="headings",
+            height=8,
+            selectmode="browse",
+        )
+        self.listings_tree.heading("id", text="ID")
+        self.listings_tree.heading("title", text="Название")
+        self.listings_tree.heading("price", text="Цена")
+        self.listings_tree.column("id", width=100, anchor="e")
+        self.listings_tree.column("title", width=350)
+        self.listings_tree.column("price", width=100, anchor="e")
+        self.listings_tree.grid(row=4, column=0, columnspan=2, sticky="nsew")
+        self.listings_tree.bind("<<TreeviewSelect>>", self._on_listing_select)
+        tree_scrollbar = ttk.Scrollbar(
+            container,
+            orient="vertical",
+            command=self.listings_tree.yview,
+        )
+        tree_scrollbar.grid(row=4, column=2, sticky="ns")
+        self.listings_tree.configure(yscrollcommand=tree_scrollbar.set)
+
+        editor = ttk.Frame(container)
+        editor.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ttk.Label(editor, text="Новая цена:").pack(side="left")
+        self.price_var = tk.StringVar(master=self.root)
+        ttk.Entry(editor, textvariable=self.price_var, width=15).pack(
+            side="left",
+            padx=(4, 8),
+        )
+        self.save_price_button = ttk.Button(
+            editor,
+            text="Сохранить на Авито",
+            command=self.save_price,
+            state="disabled",
+        )
+        self.save_price_button.pack(side="left")
+
+        self.log_text = tk.Text(container, height=12, width=70, wrap="word")
+        self.log_text.grid(row=6, column=0, columnspan=2, sticky="nsew")
         self.log_text.configure(state="disabled")
         scrollbar = ttk.Scrollbar(container, orient="vertical", command=self.log_text.yview)
-        scrollbar.grid(row=4, column=2, sticky="ns")
+        scrollbar.grid(row=6, column=2, sticky="ns")
         self.log_text.configure(yscrollcommand=scrollbar.set)
 
         container.columnconfigure(1, weight=1)
         container.rowconfigure(4, weight=1)
+        container.rowconfigure(6, weight=1)
+
+    def _refresh_listings_tree(self) -> None:
+        self.listings_tree.delete(*self.listings_tree.get_children())
+        for item in self.last_listings:
+            price = item.get("price")
+            self.listings_tree.insert(
+                "",
+                "end",
+                values=(
+                    item.get("id"),
+                    item.get("title") or "",
+                    "" if price is None else price,
+                ),
+            )
+        self.selected_item_id = None
+        self.price_var.set("")
+        self.save_price_button.state(["disabled"])
+
+    def _on_listing_select(self, event: Any = None) -> None:
+        selection = self.listings_tree.selection()
+        if not selection:
+            self.selected_item_id = None
+            self.price_var.set("")
+            self.save_price_button.state(["disabled"])
+            return
+        values = self.listings_tree.item(selection[0], "values")
+        item_id = _item_id({"id": values[0]})
+        if item_id is None:
+            return
+        item = next(
+            (item for item in self.last_listings if item.get("id") == item_id),
+            None,
+        )
+        if item is None:
+            return
+        self.selected_item_id = item_id
+        price = item.get("price")
+        self.price_var.set("" if price is None else str(price))
+        self.save_price_button.state(["disabled" if self._running else "!disabled"])
+
+    def save_price(self) -> None:
+        if self._running:
+            return
+        if self.selected_item_id is None:
+            self.append_log("Error: Select a listing")
+            return
+        price = _number(self.price_var.get())
+        if price is None or price < 0:
+            self.append_log("Error: Price must be a non-negative number")
+            return
+        client_id = self.client_id_var.get().strip()
+        client_secret = self.client_secret_var.get().strip()
+        if not client_id or not client_secret:
+            self.append_log("Error: Client ID and Client Secret are required")
+            return
+        change = {
+            "id": self.selected_item_id,
+            "price": price,
+            "idempotency_key": uuid.uuid4().hex,
+        }
+        self._set_running(True)
+        self.append_log(f"Updating price for ID {self.selected_item_id} to {price}...")
+        threading.Thread(
+            target=self._import_worker,
+            args=(client_id, client_secret, [change]),
+            daemon=True,
+        ).start()
+        self.root.after(100, self._poll_results)
 
     def _set_running(self, running: bool) -> None:
         self._running = running
@@ -614,6 +723,9 @@ class AvitoGUI:
         self.import_button.state(["disabled" if running else "!disabled"])
         self.export_button.state(
             ["disabled" if running or not self.last_listings else "!disabled"]
+        )
+        self.save_price_button.state(
+            ["disabled" if running or self.selected_item_id is None else "!disabled"]
         )
 
     def start(self) -> None:
@@ -631,6 +743,7 @@ class AvitoGUI:
             return
 
         self.last_listings = []
+        self._refresh_listings_tree()
         self._set_running(True)
         self.append_log("Loading active listings...")
         threading.Thread(
@@ -667,6 +780,7 @@ class AvitoGUI:
             self.append_log(f"Error: {payload}")
         elif operation == "get":
             self.last_listings = payload
+            self._refresh_listings_tree()
             self.append_log(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             for result in payload:
@@ -675,6 +789,7 @@ class AvitoGUI:
                 for item in self.last_listings:
                     if item.get("id") == result.get("id"):
                         item["price"] = result.get("price")
+            self._refresh_listings_tree()
             self.append_log(json.dumps(payload, ensure_ascii=False, indent=2))
         self._set_running(False)
 
