@@ -622,7 +622,9 @@ class AvitoGUI:
         )
         self.table_rows.bind("<Configure>", self._on_table_rows_configure)
         self.table_canvas.bind("<Configure>", self._on_table_canvas_configure)
-        self._bind_table_mousewheel(self.table_canvas)
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.root.bind_all("<Button-4>", self._on_mousewheel)
+        self.root.bind_all("<Button-5>", self._on_mousewheel)
 
         batch = ttk.Frame(container)
         batch.grid(row=3, column=0, sticky="ew", pady=(4, 0))
@@ -635,20 +637,26 @@ class AvitoGUI:
         )
         self.save_prices_button.pack(side="right")
 
-    def _bind_table_mousewheel(self, widget: Any) -> None:
-        widget.bind("<MouseWheel>", self._on_mousewheel)
-        widget.bind("<Button-4>", self._on_mousewheel)
-        widget.bind("<Button-5>", self._on_mousewheel)
-        for child in widget.winfo_children():
-            self._bind_table_mousewheel(child)
-
     def _on_table_rows_configure(self, event: Any = None) -> None:
         self.table_canvas.configure(scrollregion=self.table_canvas.bbox("all"))
 
     def _on_table_canvas_configure(self, event: Any) -> None:
         self.table_canvas.itemconfigure(self.table_window, width=event.width)
 
-    def _on_mousewheel(self, event: Any) -> str:
+    def _on_mousewheel(self, event: Any) -> str | None:
+        widget = getattr(event, "widget", None)
+        if widget is None or widget == self.root:
+            x_root = getattr(event, "x_root", None)
+            y_root = getattr(event, "y_root", None)
+            if x_root is None or y_root is None:
+                widget = self.table_canvas
+            else:
+                widget = self.root.winfo_containing(x_root, y_root)
+        current = widget
+        while current is not None and current != self.table_canvas:
+            current = getattr(current, "master", None)
+        if current is None:
+            return None
         number = getattr(event, "num", None)
         if number == 4:
             amount = -1
@@ -692,7 +700,6 @@ class AvitoGUI:
                 padx=4,
             )
             self.price_vars[item_id] = price_var
-        self._bind_table_mousewheel(self.table_rows)
         self._update_save_button()
 
     def _has_price_changes(self) -> bool:
