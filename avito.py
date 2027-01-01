@@ -622,9 +622,7 @@ class AvitoGUI:
         )
         self.table_rows.bind("<Configure>", self._on_table_rows_configure)
         self.table_canvas.bind("<Configure>", self._on_table_canvas_configure)
-        self.table_canvas.bind("<MouseWheel>", self._on_mousewheel)
-        self.table_canvas.bind("<Button-4>", self._on_mousewheel)
-        self.table_canvas.bind("<Button-5>", self._on_mousewheel)
+        self._bind_table_mousewheel(self.table_canvas)
 
         batch = ttk.Frame(container)
         batch.grid(row=3, column=0, sticky="ew", pady=(4, 0))
@@ -637,13 +635,20 @@ class AvitoGUI:
         )
         self.save_prices_button.pack(side="right")
 
+    def _bind_table_mousewheel(self, widget: Any) -> None:
+        widget.bind("<MouseWheel>", self._on_mousewheel)
+        widget.bind("<Button-4>", self._on_mousewheel)
+        widget.bind("<Button-5>", self._on_mousewheel)
+        for child in widget.winfo_children():
+            self._bind_table_mousewheel(child)
+
     def _on_table_rows_configure(self, event: Any = None) -> None:
         self.table_canvas.configure(scrollregion=self.table_canvas.bbox("all"))
 
     def _on_table_canvas_configure(self, event: Any) -> None:
         self.table_canvas.itemconfigure(self.table_window, width=event.width)
 
-    def _on_mousewheel(self, event: Any) -> None:
+    def _on_mousewheel(self, event: Any) -> str:
         number = getattr(event, "num", None)
         if number == 4:
             amount = -1
@@ -652,6 +657,7 @@ class AvitoGUI:
         else:
             amount = -1 if event.delta > 0 else 1
         self.table_canvas.yview_scroll(amount, "units")
+        return "break"
 
     def _refresh_listings_table(self) -> None:
         for child in self.table_rows.winfo_children():
@@ -686,6 +692,7 @@ class AvitoGUI:
                 padx=4,
             )
             self.price_vars[item_id] = price_var
+        self._bind_table_mousewheel(self.table_rows)
         self._update_save_button()
 
     def _has_price_changes(self) -> bool:
