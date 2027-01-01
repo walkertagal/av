@@ -557,9 +557,7 @@ class AvitoGUI:
         self.user_id_var = tk.StringVar(master=root)
         self.results: queue.Queue[tuple[str, bool, Any]] = queue.Queue()
         self.last_listings: list[Listing] = []
-        self.price_edits: dict[int, int | float] = {}
-        self.price_editor: Any = None
-        self.price_editor_item: str | None = None
+        self.price_vars: dict[int, Any] = {}
         self.log_lines: list[str] = []
         self.log_window: Any = None
         self.log_text: Any = None
@@ -611,28 +609,26 @@ class AvitoGUI:
         table.grid(row=2, column=0, sticky="nsew")
         table.rowconfigure(0, weight=1)
         table.columnconfigure(0, weight=1)
-        self.listings_tree = ttk.Treeview(
-            table,
-            columns=("id", "title", "price"),
-            show="headings",
-            height=12,
-            selectmode="browse",
+        self.table_canvas = tk.Canvas(table, highlightthickness=0)
+        self.table_canvas.grid(row=0, column=0, sticky="nsew")
+        table_scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.table_canvas.yview)
+        table_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.table_canvas.configure(yscrollcommand=table_scrollbar.set)
+        self.table_rows = ttk.Frame(self.table_canvas)
+        self.table_window = self.table_canvas.create_window(
+            (0, 0),
+            window=self.table_rows,
+            anchor="nw",
         )
-        self.listings_tree.heading("id", text="ID")
-        self.listings_tree.heading("title", text="Название")
-        self.listings_tree.heading("price", text="Цена")
-        self.listings_tree.column("id", width=110, anchor="e")
-        self.listings_tree.column("title", width=430)
-        self.listings_tree.column("price", width=120, anchor="e")
-        self.listings_tree.grid(row=0, column=0, sticky="nsew")
-        self.listings_tree.bind("<Double-1>", self._on_tree_double_click)
-        tree_scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.listings_tree.yview)
-        tree_scrollbar.grid(row=0, column=1, sticky="ns")
-        self.listings_tree.configure(yscrollcommand=tree_scrollbar.set)
+        self.table_rows.bind("<Configure>", self._on_table_rows_configure)
+        self.table_canvas.bind("<Configure>", self._on_table_canvas_configure)
+        self.table_canvas.bind("<MouseWheel>", self._on_mousewheel)
+        self.table_canvas.bind("<Button-4>", self._on_mousewheel)
+        self.table_canvas.bind("<Button-5>", self._on_mousewheel)
 
         batch = ttk.Frame(container)
         batch.grid(row=3, column=0, sticky="ew", pady=(4, 0))
-        ttk.Label(batch, text="Дважды кликни по цене для редактирования").pack(side="left")
+        ttk.Label(batch, text="Измени цены в полях таблицы").pack(side="left")
         self.save_prices_button = ttk.Button(
             batch,
             text="Отправить изменения на Авито",
@@ -641,103 +637,104 @@ class AvitoGUI:
         )
         self.save_prices_button.pack(side="right")
 
-    def _refresh_listings_tree(self) -> None:
-        if self.price_editor is not None:
-            editor = self.price_editor
-            self.price_editor = None
-            self.price_editor_item = None
-            editor.destroy()
-        self.listings_tree.delete(*self.listings_tree.get_children())
+    def _on_table_rows_configure(self, event: Any = None) -> None:
+        self.table_canvas.configure(scrollregion=self.table_canvas.bbox("all"))
+
+    def _on_table_canvas_configure(self, event: Any) -> None:
+        self.table_canvas.itemconfigure(self.table_window, width=event.width)
+
+    def _on_mousewheel(self, event: Any) -> None:
+        number = getattr(event, "num", None)
+        if number == 4:
+            amount = -1
+        elif number == 5:
+            amount = 1
+        else:
+            amount = -1 if event.delta > 0 else 1
+        self.table_canvas.yview_scroll(amount, "units")
+
+    def _refresh_listings_table(self) -> None:
+        for child in self.table_rows.winfo_children():
+            child.destroy()
+        self.price_vars.clear()
+        header = ttk.Frame(self.table_rows)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(header, text="ID", width=12, anchor="e").grid(row=0, column=0, padx=4)
+        ttk.Label(header, text="Название", width=45, anchor="w").grid(row=0, column=1, padx=4)
+        ttk.Label(header, text="Цена", width=12, anchor="e").grid(row=0, column=2, padx=4)
+        for row_number, item in enumerate(self.last_listings, start=1):
+            item_id = _item_id(item)
+            if item_id is None:
+                continue
+            row = ttk.Frame(self.table_rows)
+            row.grid(row=row_number, column=0, sticky="ew")
+            ttk.Label(row, text=str(item_id), width=12, anchor="e").grid(row=0, column=0, padx=4)
+            ttk.Label(row, text=item.get("title") or "", width=45, anchor="w").grid(
+                row=0,
+                column=1,
+                padx=4,
+            )
+            price = item.get("price")
+            price_var = tk.StringVar(
+                master=self.root,
+                value="" if price is None else str(price),
+            )
+            price_var.trace_add("write", lambda *args: self._update_save_button())
+            ttk.Entry(row, textvariable=price_var, width=12, justify="right").grid(
+                row=0,
+                column=2,
+                padx=4,
+            )
+            self.price_vars[item_id] = price_var
+        self._update_save_button()
+
+    def _has_price_changes(self) -> bool:
         for item in self.last_listings:
             item_id = _item_id(item)
-            price = item.get("price")
-            if item_id is not None and item_id in self.price_edits:
-                price = self.price_edits[item_id]
-            self.listings_tree.insert(
-                "",
-                "end",
-                values=(
-                    item.get("id"),
-                    item.get("title") or "",
-                    "" if price is None else price,
-                ),
-            )
-        self._update_save_button()
+            if item_id is None:
+                continue
+            price_var = self.price_vars.get(item_id)
+            if price_var is None:
+                continue
+            raw_value = price_var.get()
+            price = _number(raw_value)
+            if price is not None and price >= 0:
+                if price != item.get("price"):
+                    return True
+            elif raw_value.strip() != ("" if item.get("price") is None else str(item.get("price"))):
+                return True
+        return False
 
     def _update_save_button(self) -> None:
         self.save_prices_button.state(
-            ["disabled" if self._running or not self.price_edits else "!disabled"]
+            ["disabled" if self._running or not self._has_price_changes() else "!disabled"]
         )
 
-    def _on_tree_double_click(self, event: Any) -> str | None:
-        self._commit_price_editor()
-        if self.listings_tree.identify_region(event.x, event.y) != "cell":
-            return
-        if self.listings_tree.identify_column(event.x) != "#3":
-            return
-        item = self.listings_tree.identify_row(event.y)
-        if not item:
-            return
-        bbox = self.listings_tree.bbox(item, "#3")
-        if not bbox:
-            return
-        editor = tk.Entry(self.listings_tree)
-        editor.place(x=bbox[0], y=bbox[1], width=bbox[2], height=bbox[3])
-        values = self.listings_tree.item(item, "values")
-        editor.insert(0, str(values[2]))
-        self.price_editor = editor
-        self.price_editor_item = item
-        editor.bind("<Return>", self._commit_price_editor)
-        editor.bind("<KP_Enter>", self._commit_price_editor)
-        editor.bind("<FocusOut>", self._commit_price_editor)
-        editor.bind("<Escape>", self._cancel_price_editor)
-        editor.focus_force()
-        editor.selection_range(0, tk.END)
-        return "break"
-
-    def _commit_price_editor(self, event: Any = None) -> str | None:
-        if self.price_editor is None:
-            return
-        editor = self.price_editor
-        item = self.price_editor_item
-        self.price_editor = None
-        self.price_editor_item = None
-        raw_value = editor.get()
-        editor.destroy()
-        if item is None:
-            return
-        values = self.listings_tree.item(item, "values")
-        item_id = _item_id({"id": values[0]})
-        current = next(
-            (listing for listing in self.last_listings if _item_id(listing) == item_id),
-            None,
-        )
-        if item_id is None or current is None:
-            return
-        price = _number(raw_value)
-        if price is None or price < 0:
-            self.append_log("Error: Price must be a non-negative number")
-            current_price = self.price_edits.get(item_id, current.get("price"))
-            values[2] = "" if current_price is None else current_price
-            self.listings_tree.item(item, values=values)
-            return "break"
-        if price == current.get("price"):
-            self.price_edits.pop(item_id, None)
-        else:
-            self.price_edits[item_id] = price
-        values[2] = price
-        self.listings_tree.item(item, values=values)
-        self._update_save_button()
-        return "break"
-
-    def _cancel_price_editor(self, event: Any = None) -> str | None:
-        if self.price_editor is None:
-            return
-        editor = self.price_editor
-        self.price_editor = None
-        self.price_editor_item = None
-        editor.destroy()
-        return "break"
+    def _collect_price_changes(self) -> tuple[list[dict[str, Any]], list[str]]:
+        changes: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for item in self.last_listings:
+            item_id = _item_id(item)
+            if item_id is None:
+                continue
+            price_var = self.price_vars.get(item_id)
+            if price_var is None:
+                continue
+            price = _number(price_var.get())
+            if price is None or price < 0:
+                errors.append(f"ID {item_id}: price must be a non-negative number")
+                continue
+            if price == item.get("price"):
+                continue
+            changes.append(
+                {
+                    "id": item_id,
+                    "title": item.get("title") or f"ID {item_id}",
+                    "old_price": item.get("price"),
+                    "price": price,
+                }
+            )
+        return changes, errors
 
     def _set_running(self, running: bool) -> None:
         self._running = running
@@ -763,8 +760,7 @@ class AvitoGUI:
             return
 
         self.last_listings = []
-        self.price_edits.clear()
-        self._refresh_listings_tree()
+        self._refresh_listings_table()
         self._set_running(True)
         self.append_log("Loading active listings...")
         threading.Thread(
@@ -801,26 +797,26 @@ class AvitoGUI:
             self.append_log(f"Error: {payload}")
         elif operation == "get":
             self.last_listings = payload
-            self.price_edits.clear()
-            self._refresh_listings_tree()
+            self._refresh_listings_table()
             self.append_log(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             for result in payload:
                 if not result.get("ok"):
                     continue
                 item_id = result.get("id")
-                self.price_edits.pop(item_id, None)
                 for item in self.last_listings:
                     if item.get("id") == item_id:
                         item["price"] = result.get("price")
-            self._refresh_listings_tree()
+                price_var = self.price_vars.get(item_id)
+                if price_var is not None:
+                    price_var.set(str(result.get("price")))
+            self._update_save_button()
             self.append_log(json.dumps(payload, ensure_ascii=False, indent=2))
         self._set_running(False)
 
     def import_prices(self) -> None:
         if self._running:
             return
-        self._commit_price_editor()
         if not self.last_listings:
             self.append_log("Error: Load listings before importing prices")
             return
@@ -840,7 +836,7 @@ class AvitoGUI:
         if not path:
             return
         try:
-            changes, errors = read_price_changes(path, self.last_listings)
+            changes, errors = read_price_changes(path, self._listings_with_edits())
         except Exception as exc:
             self.append_log(f"Error: Could not read file: {exc}")
             return
@@ -916,24 +912,11 @@ class AvitoGUI:
     def save_prices(self) -> None:
         if self._running:
             return
-        self._commit_price_editor()
-        changes: list[dict[str, Any]] = []
-        for item in self.last_listings:
-            item_id = _item_id(item)
-            if item_id is None or item_id not in self.price_edits:
-                continue
-            new_price = self.price_edits[item_id]
-            if new_price == item.get("price"):
-                continue
-            changes.append(
-                {
-                    "id": item_id,
-                    "title": item.get("title") or f"ID {item_id}",
-                    "old_price": item.get("price"),
-                    "price": new_price,
-                    "idempotency_key": uuid.uuid4().hex,
-                }
-            )
+        changes, errors = self._collect_price_changes()
+        if errors:
+            for error in errors:
+                self.append_log(f"Error: {error}")
+            return
         if not changes:
             self.append_log("No price changes")
             self._update_save_button()
@@ -943,6 +926,8 @@ class AvitoGUI:
         if not client_id or not client_secret:
             self.append_log("Error: Client ID and Client Secret are required")
             return
+        for change in changes:
+            change["idempotency_key"] = uuid.uuid4().hex
         self._set_running(True)
         self.append_log(f"Sending {len(changes)} price changes...")
         for change in changes:
@@ -962,13 +947,15 @@ class AvitoGUI:
         for item in self.last_listings:
             copied = dict(item)
             item_id = _item_id(item)
-            if item_id is not None and item_id in self.price_edits:
-                copied["price"] = self.price_edits[item_id]
+            price_var = self.price_vars.get(item_id) if item_id is not None else None
+            if price_var is not None:
+                price = _number(price_var.get())
+                if price is not None and price >= 0:
+                    copied["price"] = price
             result.append(copied)
         return result
 
     def export_excel(self) -> None:
-        self._commit_price_editor()
         if not self.last_listings:
             self.append_log("Error: No listings to export")
             return
