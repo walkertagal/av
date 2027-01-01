@@ -669,7 +669,7 @@ class AvitoGUI:
             ["disabled" if self._running or not self.price_edits else "!disabled"]
         )
 
-    def _on_tree_double_click(self, event: Any) -> None:
+    def _on_tree_double_click(self, event: Any) -> str | None:
         self._commit_price_editor()
         if self.listings_tree.identify_region(event.x, event.y) != "cell":
             return
@@ -688,12 +688,14 @@ class AvitoGUI:
         self.price_editor = editor
         self.price_editor_item = item
         editor.bind("<Return>", self._commit_price_editor)
+        editor.bind("<KP_Enter>", self._commit_price_editor)
         editor.bind("<FocusOut>", self._commit_price_editor)
         editor.bind("<Escape>", self._cancel_price_editor)
-        editor.focus_set()
+        editor.focus_force()
         editor.selection_range(0, tk.END)
+        return "break"
 
-    def _commit_price_editor(self, event: Any = None) -> None:
+    def _commit_price_editor(self, event: Any = None) -> str | None:
         if self.price_editor is None:
             return
         editor = self.price_editor
@@ -718,7 +720,7 @@ class AvitoGUI:
             current_price = self.price_edits.get(item_id, current.get("price"))
             values[2] = "" if current_price is None else current_price
             self.listings_tree.item(item, values=values)
-            return
+            return "break"
         if price == current.get("price"):
             self.price_edits.pop(item_id, None)
         else:
@@ -726,14 +728,16 @@ class AvitoGUI:
         values[2] = price
         self.listings_tree.item(item, values=values)
         self._update_save_button()
+        return "break"
 
-    def _cancel_price_editor(self, event: Any = None) -> None:
+    def _cancel_price_editor(self, event: Any = None) -> str | None:
         if self.price_editor is None:
             return
         editor = self.price_editor
         self.price_editor = None
         self.price_editor_item = None
         editor.destroy()
+        return "break"
 
     def _set_running(self, running: bool) -> None:
         self._running = running
