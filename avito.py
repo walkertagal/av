@@ -98,6 +98,11 @@ def _text(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _touchpad_vertical_delta(delta: int) -> int:
+    value = delta & 0xFFFF
+    return value - 0x10000 if value >= 0x8000 else value
+
+
 def _parse_listing(item: Any) -> Listing | None:
     source = _listing_source(item)
     if source is None:
@@ -622,9 +627,14 @@ class AvitoGUI:
         )
         self.table_rows.bind("<Configure>", self._on_table_rows_configure)
         self.table_canvas.bind("<Configure>", self._on_table_canvas_configure)
+        self._bind_touchpad_scroll(self.table_canvas)
         self.root.bind_all("<MouseWheel>", self._on_mousewheel)
         self.root.bind_all("<Button-4>", self._on_mousewheel)
         self.root.bind_all("<Button-5>", self._on_mousewheel)
+        try:
+            self.root.bind_all("<TouchpadScroll>", self._on_touchpad_scroll)
+        except tk.TclError:
+            pass
 
         batch = ttk.Frame(container)
         batch.grid(row=3, column=0, sticky="ew", pady=(4, 0))
@@ -643,7 +653,15 @@ class AvitoGUI:
     def _on_table_canvas_configure(self, event: Any) -> None:
         self.table_canvas.itemconfigure(self.table_window, width=event.width)
 
-    def _on_mousewheel(self, event: Any) -> str | None:
+    def _bind_touchpad_scroll(self, widget: Any) -> None:
+        try:
+            widget.bind("<TouchpadScroll>", self._on_touchpad_scroll)
+        except tk.TclError:
+            return
+        for child in widget.winfo_children():
+            self._bind_touchpad_scroll(child)
+
+    def _event_over_table(self, event: Any) -> bool:
         widget = getattr(event, "widget", None)
         if widget is None or widget == self.root:
             x_root = getattr(event, "x_root", None)
@@ -655,7 +673,10 @@ class AvitoGUI:
         current = widget
         while current is not None and current != self.table_canvas:
             current = getattr(current, "master", None)
-        if current is None:
+        return current is not None
+
+    def _on_mousewheel(self, event: Any) -> str | None:
+        if not self._event_over_table(event):
             return None
         number = getattr(event, "num", None)
         if number == 4:
@@ -665,6 +686,24 @@ class AvitoGUI:
         else:
             amount = -1 if event.delta > 0 else 1
         self.table_canvas.yview_scroll(amount, "units")
+        return "break"
+
+    def _on_touchpad_scroll(self, event: Any) -> str | None:
+        if not self._event_over_table(event):
+            return None
+        vertical_delta = _touchpad_vertical_delta(int(event.delta))
+        if not vertical_delta:
+            return "break"
+        first, last = self.table_canvas.yview()
+        height = self.table_canvas.winfo_height()
+        if height <= 0 or last - first >= 1.0:
+            return "break"
+        scale = float(self.table_canvas.tk.call("tk", "scaling")) * 0.75
+        pixels = round(-vertical_delta * scale)
+        if not pixels:
+            return "break"
+        fraction = first + pixels * (last - first) / height
+        self.table_canvas.yview_moveto(max(0.0, min(1.0, fraction)))
         return "break"
 
     def _refresh_listings_table(self) -> None:
@@ -700,6 +739,7 @@ class AvitoGUI:
                 padx=4,
             )
             self.price_vars[item_id] = price_var
+        self._bind_touchpad_scroll(self.table_rows)
         self._update_save_button()
 
     def _has_price_changes(self) -> bool:
